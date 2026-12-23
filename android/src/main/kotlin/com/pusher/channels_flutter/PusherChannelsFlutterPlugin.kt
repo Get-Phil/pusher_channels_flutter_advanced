@@ -91,7 +91,6 @@ class PusherChannelsFlutterPlugin : FlutterPlugin, MethodCallHandler, ActivityAw
         result: Result
     ) {
         try {
-            client?.retire()
             val options = PusherOptions()
             if (call.argument<String>("cluster") != null) options.setCluster(call.argument("cluster"))
             if (call.argument<Boolean>("useTLS") != null) options.isUseTLS =
@@ -112,13 +111,16 @@ class PusherChannelsFlutterPlugin : FlutterPlugin, MethodCallHandler, ActivityAw
                 options.proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress(host, port.toInt()))
             }
             val apiKey = call.argument<String>("apiKey")
-            createClient = {
+            val create = {
                 Client().also {
                     if (useAuthorizer) options.channelAuthorizer = it
                     it.pusher = Pusher(apiKey, options)
                 }
             }
-            client = createClient!!()
+            val next = create()
+            client?.retire()
+            client = next
+            createClient = create
             Log.i(TAG, "Start $pusher")
             result.success(null)
         } catch (e: Exception) {
@@ -137,7 +139,7 @@ class PusherChannelsFlutterPlugin : FlutterPlugin, MethodCallHandler, ActivityAw
         // a late close reports the new connection as disconnected. Leave the old client behind and
         // carry its channels over to a fresh one.
         client = createClient!!()
-        old.channelNames.forEach { client!!.subscribe(it) }
+        old.channelNames.filter(old::holds).forEach { client!!.subscribe(it) }
         old.retire()
         result.success(null)
     }
@@ -177,6 +179,8 @@ class PusherChannelsFlutterPlugin : FlutterPlugin, MethodCallHandler, ActivityAw
         val channelNames = linkedSetOf<String>()
         @Volatile
         private var retired = false
+        @Volatile
+        private var pendingAuth: Semaphore? = null
         // The last state Dart was told, which can trail the client's own. Main thread only.
         private var reported = ConnectionState.DISCONNECTED
 
@@ -198,9 +202,20 @@ class PusherChannelsFlutterPlugin : FlutterPlugin, MethodCallHandler, ActivityAw
             pusher.unsubscribe(channelName)
         }
 
+        /** The library lets go of a channel that fails to authorize. */
+        fun holds(channelName: String) = when {
+            channelName.startsWith("private-encrypted-") ->
+                pusher.getPrivateEncryptedChannel(channelName)
+            channelName.startsWith("private-") -> pusher.getPrivateChannel(channelName)
+            channelName.startsWith("presence-") -> pusher.getPresenceChannel(channelName)
+            else -> pusher.getChannel(channelName)
+        } != null
+
         /** Closes the connection and reports it closed now, however long the socket takes. */
         fun retire() {
             retired = true
+            // All clients share one lock, held while authorizing: don't make the next client wait.
+            pendingAuth?.release()
             pusher.disconnect()
             if (reported == ConnectionState.DISCONNECTED) return
             if (reported != ConnectionState.DISCONNECTING) {
@@ -226,9 +241,10 @@ class PusherChannelsFlutterPlugin : FlutterPlugin, MethodCallHandler, ActivityAw
         }
 
         override fun authorize(channelName: String?, socketId: String?): String? {
-            if (retired) return "{ }"
             var result: String? = null
             val mutex = Semaphore(0)
+            pendingAuth = mutex
+            if (retired) return "{ }"
             try {
                 activity!!.runOnUiThread {
                     methodChannel.invokeMethod("onAuthorizer", mapOf(
@@ -261,11 +277,13 @@ class PusherChannelsFlutterPlugin : FlutterPlugin, MethodCallHandler, ActivityAw
                 mutex.release()
             }
             mutex.acquire()
-            return result
+            return result ?: "{ }"
         }
 
         // Event handlers
         override fun onConnectionStateChange(change: ConnectionStateChange) {
+            // Retired while still connecting, when disconnect() has nothing to close yet.
+            if (retired && change.currentState == ConnectionState.CONNECTED) pusher.disconnect()
             activity?.runOnUiThread {
                 if (!retired) reportState(change.previousState, change.currentState)
             }
