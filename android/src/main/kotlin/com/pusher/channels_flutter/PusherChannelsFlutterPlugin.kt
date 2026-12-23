@@ -22,13 +22,13 @@ import java.net.InetSocketAddress
 import java.net.Proxy
 import java.util.concurrent.Semaphore
 
-class PusherChannelsFlutterPlugin : FlutterPlugin, MethodCallHandler, ActivityAware,
-    ConnectionEventListener, ChannelEventListener, SubscriptionEventListener,
-    PrivateChannelEventListener, PrivateEncryptedChannelEventListener, PresenceChannelEventListener,
-    ChannelAuthorizer {
+class PusherChannelsFlutterPlugin : FlutterPlugin, MethodCallHandler, ActivityAware {
     private var activity: Activity? = null
     private lateinit var methodChannel: MethodChannel
-    private var pusher: Pusher? = null
+    private var client: Client? = null
+    private val pusher: Pusher?
+        get() = client?.pusher
+    private var createClient: (() -> Client)? = null
     private val TAG = "PusherChannelsFlutter"
 
     override fun onAttachedToEngine(flutterPluginBinding: FlutterPlugin.FlutterPluginBinding) {
@@ -86,20 +86,12 @@ class PusherChannelsFlutterPlugin : FlutterPlugin, MethodCallHandler, ActivityAw
         }
     }
 
-    private fun callback(method: String, args: Any) {
-        activity?.runOnUiThread {
-            methodChannel.invokeMethod(method, args)
-        }
-    }
-
     private fun init(
         call: MethodCall,
         result: Result
     ) {
         try {
-            if (pusher != null) {
-                pusher!!.disconnect()
-            }
+            client?.retire()
             val options = PusherOptions()
             if (call.argument<String>("cluster") != null) options.setCluster(call.argument("cluster"))
             if (call.argument<Boolean>("useTLS") != null) options.isUseTLS =
@@ -114,12 +106,19 @@ class PusherChannelsFlutterPlugin : FlutterPlugin, MethodCallHandler, ActivityAw
                 call.argument("maxReconnectGapInSeconds")!!
             if (call.argument<String>("authEndpoint") != null) options.channelAuthorizer =
                 HttpChannelAuthorizer(call.argument("authEndpoint"))
-            if (call.argument<String>("authorizer") != null) options.channelAuthorizer = this
+            val useAuthorizer = call.argument<Any>("authorizer") != null
             if (call.argument<String>("proxy") != null) {
                 val (host, port) = call.argument<String>("proxy")!!.split(':')
                 options.proxy = Proxy(Proxy.Type.HTTP, InetSocketAddress(host, port.toInt()))
             }
-            pusher = Pusher(call.argument("apiKey"), options)
+            val apiKey = call.argument<String>("apiKey")
+            createClient = {
+                Client().also {
+                    if (useAuthorizer) options.channelAuthorizer = it
+                    it.pusher = Pusher(apiKey, options)
+                }
+            }
+            client = createClient!!()
             Log.i(TAG, "Start $pusher")
             result.success(null)
         } catch (e: Exception) {
@@ -128,32 +127,28 @@ class PusherChannelsFlutterPlugin : FlutterPlugin, MethodCallHandler, ActivityAw
     }
 
     private fun connect(result: Result) {
-        pusher!!.connect(this, ConnectionState.ALL)
+        pusher!!.connect(client, ConnectionState.ALL)
         result.success(null)
     }
 
     private fun disconnect(result: Result) {
-        pusher!!.disconnect()
+        val old = client!!
+        // pusher-java-client keeps listening to a closing socket after connect() opens a new one, so
+        // a late close reports the new connection as disconnected. Leave the old client behind and
+        // carry its channels over to a fresh one.
+        client = createClient!!()
+        old.channelNames.forEach { client!!.subscribe(it) }
+        old.retire()
         result.success(null)
     }
 
     private fun subscribe(channelName: String, result: Result) {
-        val channel = when {
-            channelName.startsWith("private-encrypted-") -> pusher!!.subscribePrivateEncrypted(
-                channelName, this
-            )
-            channelName.startsWith("private-") -> pusher!!.subscribePrivate(channelName, this)
-            channelName.startsWith("presence-") -> pusher!!.subscribePresence(
-                channelName, this
-            )
-            else -> pusher!!.subscribe(channelName, this)
-        }
-        channel.bindGlobal(this)
+        client!!.subscribe(channelName)
         result.success(null)
     }
 
     private fun unsubscribe(channelName: String, result: Result) {
-        pusher!!.unsubscribe(channelName)
+        client!!.unsubscribe(channelName)
         result.success(null)
     }
 
@@ -174,157 +169,211 @@ class PusherChannelsFlutterPlugin : FlutterPlugin, MethodCallHandler, ActivityAw
         result.success(socketId)
     }
 
-    override fun authorize(channelName: String?, socketId: String?): String? {
-        var result: String? = null
-        val mutex = Semaphore(0)
-        try {
-            activity!!.runOnUiThread {
-                methodChannel.invokeMethod("onAuthorizer", mapOf(
-                    "channelName" to channelName,
-                    "socketId" to socketId
-                ), object : Result {
-                    override fun success(o: Any?) {
-                        if (o != null) {
-                            val gson = Gson()
-                            result = gson.toJson(o)
-                        } else {
-                            result = "{ }"
-                        }
-                        mutex.release()
-                    }
-                    override fun error(s: String, s1: String?, o: Any?) {
-                        Log.i(TAG, "Pusher authorize error: " + s)
-                        result = "{ }"
-                        mutex.release()
-                    }
-                    override fun notImplemented() {
-                        result = "{ }"
-                        mutex.release()
-                    }
-                })
+    /** One Pusher client and its listeners. Once retired, nothing it reports reaches Dart. */
+    private inner class Client : ConnectionEventListener, ChannelEventListener,
+        SubscriptionEventListener, PrivateChannelEventListener,
+        PrivateEncryptedChannelEventListener, PresenceChannelEventListener, ChannelAuthorizer {
+        lateinit var pusher: Pusher
+        val channelNames = linkedSetOf<String>()
+        @Volatile
+        private var retired = false
+        // The last state Dart was told, which can trail the client's own. Main thread only.
+        private var reported = ConnectionState.DISCONNECTED
+
+        fun subscribe(channelName: String) {
+            val channel = when {
+                channelName.startsWith("private-encrypted-") -> pusher.subscribePrivateEncrypted(
+                    channelName, this
+                )
+                channelName.startsWith("private-") -> pusher.subscribePrivate(channelName, this)
+                channelName.startsWith("presence-") -> pusher.subscribePresence(channelName, this)
+                else -> pusher.subscribe(channelName, this)
             }
-        } catch (exception: Exception) {
-            Log.i(TAG, "Pusher authorize error: " + exception.toString())
-            result = "{ }"
-            mutex.release()
+            channel.bindGlobal(this)
+            channelNames.add(channelName)
         }
-        mutex.acquire()
-        return result
-    }
 
-    // Event handlers
-    override fun onConnectionStateChange(change: ConnectionStateChange) {
-        callback(
-            "onConnectionStateChange", mapOf(
-                "previousState" to change.previousState.toString(),
-                "currentState" to change.currentState.toString()
+        fun unsubscribe(channelName: String) {
+            channelNames.remove(channelName)
+            pusher.unsubscribe(channelName)
+        }
+
+        /** Closes the connection and reports it closed now, however long the socket takes. */
+        fun retire() {
+            retired = true
+            pusher.disconnect()
+            if (reported == ConnectionState.DISCONNECTED) return
+            if (reported != ConnectionState.DISCONNECTING) {
+                reportState(reported, ConnectionState.DISCONNECTING)
+            }
+            reportState(ConnectionState.DISCONNECTING, ConnectionState.DISCONNECTED)
+        }
+
+        private fun reportState(previous: ConnectionState, current: ConnectionState) {
+            reported = current
+            methodChannel.invokeMethod(
+                "onConnectionStateChange", mapOf(
+                    "previousState" to previous.toString(),
+                    "currentState" to current.toString()
+                )
             )
-        )
-    }
+        }
 
-    override fun onSubscriptionSucceeded(channelName: String) {
-        if (!channelName.startsWith("presence-")) {
+        private fun callback(method: String, args: Any) {
+            activity?.runOnUiThread {
+                if (!retired) methodChannel.invokeMethod(method, args)
+            }
+        }
+
+        override fun authorize(channelName: String?, socketId: String?): String? {
+            if (retired) return "{ }"
+            var result: String? = null
+            val mutex = Semaphore(0)
+            try {
+                activity!!.runOnUiThread {
+                    methodChannel.invokeMethod("onAuthorizer", mapOf(
+                        "channelName" to channelName,
+                        "socketId" to socketId
+                    ), object : Result {
+                        override fun success(o: Any?) {
+                            if (o != null) {
+                                val gson = Gson()
+                                result = gson.toJson(o)
+                            } else {
+                                result = "{ }"
+                            }
+                            mutex.release()
+                        }
+                        override fun error(s: String, s1: String?, o: Any?) {
+                            Log.i(TAG, "Pusher authorize error: " + s)
+                            result = "{ }"
+                            mutex.release()
+                        }
+                        override fun notImplemented() {
+                            result = "{ }"
+                            mutex.release()
+                        }
+                    })
+                }
+            } catch (exception: Exception) {
+                Log.i(TAG, "Pusher authorize error: " + exception.toString())
+                result = "{ }"
+                mutex.release()
+            }
+            mutex.acquire()
+            return result
+        }
+
+        // Event handlers
+        override fun onConnectionStateChange(change: ConnectionStateChange) {
+            activity?.runOnUiThread {
+                if (!retired) reportState(change.previousState, change.currentState)
+            }
+        }
+
+        override fun onSubscriptionSucceeded(channelName: String) {
+            if (!channelName.startsWith("presence-")) {
+                callback(
+                    "onEvent", mapOf(
+                        "channelName" to channelName,
+                        "eventName" to "pusher:subscription_succeeded",
+                        "data" to emptyMap<String,String>()
+                    )
+                )
+            }
+        }
+
+        override fun onEvent(event: PusherEvent) {
+            callback(
+                "onEvent", mapOf(
+                    "channelName" to event.channelName,
+                    "eventName" to event.eventName,
+                    "userId" to event.userId,
+                    "data" to event.data
+                )
+            )
+        }
+
+        override fun onAuthenticationFailure(message: String, e: Exception) {
+            callback(
+                "onSubscriptionError", mapOf(
+                    "message" to message,
+                    "error" to e.toString()
+                )
+            )
+        } 
+
+        // Other ChannelEventListener methods
+        override fun onUsersInformationReceived(channelName: String?, users: MutableSet<User>?) {
+            val gson = Gson()
+            val channel = pusher.getPresenceChannel(channelName)
+            val hash = mutableMapOf<String, Any?>()
+            // convert users back to original structure.
+            for (user in users!!) {
+                hash[user.id] = gson.fromJson(user.info, Map::class.java)
+            }
+            val data = mapOf(
+                "presence" to mapOf(
+                    "count" to users.size,
+                    "ids" to users.map { it.id },
+                    "hash" to hash
+                )
+            )
             callback(
                 "onEvent", mapOf(
                     "channelName" to channelName,
                     "eventName" to "pusher:subscription_succeeded",
-                    "data" to emptyMap<String,String>()
+                    "userId" to channel.me.id,
+                    "data" to data
                 )
             )
         }
-    }
 
-    override fun onEvent(event: PusherEvent) {
-        callback(
-            "onEvent", mapOf(
-                "channelName" to event.channelName,
-                "eventName" to event.eventName,
-                "userId" to event.userId,
-                "data" to event.data
+        override fun onDecryptionFailure(event: String?, reason: String?) {
+            callback(
+                "onDecryptionFailure", mapOf(
+                    "event" to event,
+                    "reason" to reason
+                )
             )
-        )
-    }
-
-    override fun onAuthenticationFailure(message: String, e: Exception) {
-        callback(
-            "onSubscriptionError", mapOf(
-                "message" to message,
-                "error" to e.toString()
-            )
-        )
-    } 
-    
-    // Other ChannelEventListener methods
-    override fun onUsersInformationReceived(channelName: String?, users: MutableSet<User>?) {
-        val gson = Gson()
-        val channel = pusher!!.getPresenceChannel(channelName)
-        val hash = mutableMapOf<String, Any?>()
-        // convert users back to original structure.
-        for (user in users!!) {
-            hash[user.id] = gson.fromJson(user.info, Map::class.java)
         }
-        val data = mapOf(
-            "presence" to mapOf(
-                "count" to users.size,
-                "ids" to users.map { it.id },
-                "hash" to hash
-            )
-        )
-        callback(
-            "onEvent", mapOf(
-                "channelName" to channelName,
-                "eventName" to "pusher:subscription_succeeded",
-                "userId" to channel.me.id,
-                "data" to data
-            )
-        )
-    }
 
-    override fun onDecryptionFailure(event: String?, reason: String?) {
-        callback(
-            "onDecryptionFailure", mapOf(
-                "event" to event,
-                "reason" to reason
-            )
-        )
-    }
-
-    override fun userSubscribed(channelName: String, user: User) {
-        callback(
-            "onMemberAdded", mapOf(
-                "channelName" to channelName,
-                "user" to mapOf(
-                    "userId" to user.id,
-                    "userInfo" to user.info
+        override fun userSubscribed(channelName: String, user: User) {
+            callback(
+                "onMemberAdded", mapOf(
+                    "channelName" to channelName,
+                    "user" to mapOf(
+                        "userId" to user.id,
+                        "userInfo" to user.info
+                    )
                 )
             )
-        )
-    }
+        }
 
-    override fun userUnsubscribed(channelName: String, user: User) {
-        callback(
-            "onMemberRemoved", mapOf(
-                "channelName" to channelName,
-                "user" to mapOf(
-                    "userId" to user.id,
-                    "userInfo" to user.info
+        override fun userUnsubscribed(channelName: String, user: User) {
+            callback(
+                "onMemberRemoved", mapOf(
+                    "channelName" to channelName,
+                    "user" to mapOf(
+                        "userId" to user.id,
+                        "userInfo" to user.info
+                    )
                 )
             )
-        )
-    } // Other ChannelEventListener methods
+        } // Other ChannelEventListener methods
 
-    override fun onError(message: String, code: String?, e: Exception?) {
-        callback(
-            "onError", mapOf(
-                "message" to message,
-                "code" to code,
-                "error" to e.toString()
+        override fun onError(message: String, code: String?, e: Exception?) {
+            callback(
+                "onError", mapOf(
+                    "message" to message,
+                    "code" to code,
+                    "error" to e.toString()
+                )
             )
-        )
-    }
+        }
 
-    override fun onError(message: String, e: Exception) {
-        onError(message, "", e)
+        override fun onError(message: String, e: Exception) {
+            onError(message, "", e)
+        }
     }
 }
-

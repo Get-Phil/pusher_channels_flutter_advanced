@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased (Get-Phil fork)
+
+- Android: use a new Pusher client after `disconnect()`, so an old socket that closes late no longer reports the new connection as disconnected, and reconnecting doesn't wait for it
+
 ## 3.1.0
 
 - Migrate web from discontinued `package:js` to `dart:js_interop`
